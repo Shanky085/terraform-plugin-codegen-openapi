@@ -9,6 +9,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/hashicorp/terraform-plugin-codegen-spec/code"
 	"github.com/hashicorp/terraform-plugin-codegen-spec/schema"
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	"github.com/pb33f/libopenapi/orderedmap"
 
@@ -230,6 +231,60 @@ func TestBuildMapResource(t *testing.T) {
 					},
 					ComputedOptionalRequired: schema.Required,
 					Description:              new("hey there! I'm a map type with strings, required."),
+				},
+			},
+		},
+		"map attribute with string enum element validator": {
+			schema: &base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"map_with_enum_strings": base.CreateSchemaProxy(&base.Schema{
+						Type:          []string{"object"},
+						MinProperties: new(int64(1)),
+						AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+							A: base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"string"},
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "read"},
+									{Kind: yaml.ScalarNode, Value: "write"},
+								},
+							}),
+						},
+					}),
+				}),
+			},
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceMapAttribute{
+					Name: "map_with_enum_strings",
+					ElementType: schema.ElementType{
+						String: &schema.StringType{},
+					},
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.MapValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+									},
+								},
+								SchemaDefinition: "mapvalidator.SizeAtLeast(1)",
+							},
+						},
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+									},
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "mapvalidator.ValueStringsAre(\nstringvalidator.OneOf(\n\"read\",\n\"write\",\n),\n)",
+							},
+						},
+					},
 				},
 			},
 		},
@@ -469,6 +524,49 @@ func TestBuildMapDataSource(t *testing.T) {
 				},
 			},
 		},
+		"map attribute with string enum element validator": {
+			schema: &base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"map_with_enum_strings": base.CreateSchemaProxy(&base.Schema{
+						Type: []string{"object"},
+						AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+							A: base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"string"},
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "read"},
+									{Kind: yaml.ScalarNode, Value: "write"},
+								},
+							}),
+						},
+					}),
+				}),
+			},
+			expectedAttributes: attrmapper.DataSourceAttributes{
+				&attrmapper.DataSourceMapAttribute{
+					Name: "map_with_enum_strings",
+					ElementType: schema.ElementType{
+						String: &schema.StringType{},
+					},
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.MapValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+									},
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "mapvalidator.ValueStringsAre(\nstringvalidator.OneOf(\n\"read\",\n\"write\",\n),\n)",
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -705,6 +803,49 @@ func TestBuildMapProvider(t *testing.T) {
 				},
 			},
 		},
+		"map attribute with string enum element validator": {
+			schema: &base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"map_with_enum_strings": base.CreateSchemaProxy(&base.Schema{
+						Type: []string{"object"},
+						AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+							A: base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"string"},
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "read"},
+									{Kind: yaml.ScalarNode, Value: "write"},
+								},
+							}),
+						},
+					}),
+				}),
+			},
+			expectedAttributes: attrmapper.ProviderAttributes{
+				&attrmapper.ProviderMapAttribute{
+					Name: "map_with_enum_strings",
+					ElementType: schema.ElementType{
+						String: &schema.StringType{},
+					},
+					OptionalRequired: schema.Optional,
+					Validators: []schema.MapValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+									},
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "mapvalidator.ValueStringsAre(\nstringvalidator.OneOf(\n\"read\",\n\"write\",\n),\n)",
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -801,6 +942,112 @@ func TestGetMapValidators(t *testing.T) {
 				},
 			},
 		},
+		"minProperties-and-string-enum-values": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:          []string{"object"},
+					MinProperties: new(int64(1)),
+					AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+						A: base.CreateSchemaProxy(&base.Schema{
+							Type: []string{"string"},
+							Enum: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Value: "read"},
+								{Kind: yaml.ScalarNode, Value: "write"},
+							},
+						}),
+					},
+				},
+			},
+			expected: []schema.MapValidator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+							},
+						},
+						SchemaDefinition: "mapvalidator.SizeAtLeast(1)",
+					},
+				},
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+							},
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+							},
+						},
+						SchemaDefinition: "mapvalidator.ValueStringsAre(\nstringvalidator.OneOf(\n\"read\",\n\"write\",\n),\n)",
+					},
+				},
+			},
+		},
+		"float64-bounds-values": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type: []string{"object"},
+					AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+						A: base.CreateSchemaProxy(&base.Schema{
+							Type:    []string{"number"},
+							Format:  "double",
+							Minimum: new(0.5),
+							Maximum: new(9.5),
+						}),
+					},
+				},
+			},
+			expected: []schema.MapValidator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+							},
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/float64validator",
+							},
+						},
+						SchemaDefinition: "mapvalidator.ValueFloat64sAre(\nfloat64validator.Between(0.5, 9.5),\n)",
+					},
+				},
+			},
+		},
+		"declared-properties-skips-additional-properties-value-validator": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:          []string{"object"},
+					MinProperties: new(int64(1)),
+					Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+						"protocol": base.CreateSchemaProxy(&base.Schema{
+							Type: []string{"string"},
+						}),
+					}),
+					AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+						A: base.CreateSchemaProxy(&base.Schema{
+							Type: []string{"string"},
+							Enum: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Value: "read"},
+								{Kind: yaml.ScalarNode, Value: "write"},
+							},
+						}),
+					},
+				},
+			},
+			expected: []schema.MapValidator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator",
+							},
+						},
+						SchemaDefinition: "mapvalidator.SizeAtLeast(1)",
+					},
+				},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -815,4 +1062,124 @@ func TestGetMapValidators(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildSchema_AllOfPatternProperties(t *testing.T) {
+	t.Parallel()
+
+	t.Run("allOf with sibling patternProperties and additionalProperties skips ValueStringsAre", func(t *testing.T) {
+		t.Parallel()
+
+		targetPatternProps := orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+			"^existing-": base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+		})
+		siblingPatternProps := orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+			"^special-": base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+		})
+		target := &base.Schema{
+			Type:              []string{"object"},
+			PatternProperties: targetPatternProps,
+		}
+		sibling := &base.Schema{
+			MinProperties:     new(int64(1)),
+			PatternProperties: siblingPatternProps,
+			AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+				A: base.CreateSchemaProxy(&base.Schema{
+					Type: []string{"string"},
+					Enum: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Value: "read"},
+						{Kind: yaml.ScalarNode, Value: "write"},
+					},
+				}),
+			},
+			AllOf: []*base.SchemaProxy{base.CreateSchemaProxy(target)},
+		}
+		root := base.CreateSchemaProxy(&base.Schema{
+			Type: []string{"object"},
+			Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+				"entries": base.CreateSchemaProxy(sibling),
+			}),
+		})
+
+		built, err := oas.BuildSchema(root, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		attrs, err := built.BuildResourceAttributes()
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		expected := attrmapper.ResourceAttributes{
+			&attrmapper.ResourceMapAttribute{
+				Name:                     "entries",
+				ComputedOptionalRequired: schema.ComputedOptional,
+				ElementType:              schema.ElementType{String: &schema.StringType{}},
+				Validators: []schema.MapValidator{
+					{
+						Custom: &schema.CustomValidator{
+							Imports:          []code.Import{{Path: "github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"}},
+							SchemaDefinition: "mapvalidator.SizeAtLeast(1)",
+						},
+					},
+				},
+			},
+		}
+		if diff := cmp.Diff(attrs, expected); diff != "" {
+			t.Errorf("unexpected difference: %s", diff)
+		}
+
+		// Neither target nor sibling PatternProperties should have been mutated.
+		if target.PatternProperties.Len() != 1 || sibling.PatternProperties.Len() != 1 {
+			t.Errorf("patternProperties mutated: target=%d sibling=%d", target.PatternProperties.Len(), sibling.PatternProperties.Len())
+		}
+	})
+
+	t.Run("allOf with target patternProperties and sibling additionalProperties skips ValueStringsAre", func(t *testing.T) {
+		t.Parallel()
+
+		target := &base.Schema{
+			Type: []string{"object"},
+			PatternProperties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+				"^special-": base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+			}),
+		}
+		root := base.CreateSchemaProxy(&base.Schema{
+			Type: []string{"object"},
+			Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+				"entries": base.CreateSchemaProxy(&base.Schema{
+					AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{
+						A: base.CreateSchemaProxy(&base.Schema{
+							Type: []string{"string"},
+							Enum: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Value: "read"},
+								{Kind: yaml.ScalarNode, Value: "write"},
+							},
+						}),
+					},
+					AllOf: []*base.SchemaProxy{base.CreateSchemaProxy(target)},
+				}),
+			}),
+		})
+
+		built, err := oas.BuildSchema(root, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		attrs, err := built.BuildResourceAttributes()
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		expected := attrmapper.ResourceAttributes{
+			&attrmapper.ResourceMapAttribute{
+				Name:                     "entries",
+				ComputedOptionalRequired: schema.ComputedOptional,
+				ElementType:              schema.ElementType{String: &schema.StringType{}},
+			},
+		}
+		if diff := cmp.Diff(attrs, expected); diff != "" {
+			t.Errorf("unexpected difference: %s", diff)
+		}
+	})
 }

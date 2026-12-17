@@ -4,9 +4,15 @@
 package oas
 
 import (
+	"log/slog"
+	"math"
+	"math/big"
+
 	"github.com/doitintl/terraform-plugin-codegen-openapi/internal/mapper/attrmapper"
 	"github.com/doitintl/terraform-plugin-codegen-openapi/internal/mapper/frameworkvalidators"
 	"github.com/hashicorp/terraform-plugin-codegen-spec/schema"
+	"github.com/pb33f/go-yaml"
+	lowbase "github.com/pb33f/libopenapi/datamodel/low/base"
 )
 
 func (s *OASSchema) BuildIntegerResource(name string, computability schema.ComputedOptionalRequired) (attrmapper.ResourceAttribute, *SchemaError) {
@@ -101,22 +107,166 @@ func (s *OASSchema) GetIntegerValidators() []schema.Int64Validator {
 		}
 	}
 
-	minimum := s.Schema.Minimum
-	maximum := s.Schema.Maximum
-
-	if minimum != nil && maximum != nil {
+	minInt, hasMin, maxInt, hasMax := s.resolveInt64Bounds()
+	if hasMin && hasMax {
+		if minInt <= maxInt {
+			result = append(result, schema.Int64Validator{
+				Custom: frameworkvalidators.Int64ValidatorBetween(minInt, maxInt),
+			})
+		} else {
+			result = append(result,
+				schema.Int64Validator{
+					Custom: frameworkvalidators.Int64ValidatorAtLeast(minInt),
+				},
+				schema.Int64Validator{
+					Custom: frameworkvalidators.Int64ValidatorAtMost(maxInt),
+				},
+			)
+		}
+	} else if hasMin {
 		result = append(result, schema.Int64Validator{
-			Custom: frameworkvalidators.Int64ValidatorBetween(int64(*minimum), int64(*maximum)),
+			Custom: frameworkvalidators.Int64ValidatorAtLeast(minInt),
 		})
-	} else if minimum != nil {
+	} else if hasMax {
 		result = append(result, schema.Int64Validator{
-			Custom: frameworkvalidators.Int64ValidatorAtLeast(int64(*minimum)),
-		})
-	} else if maximum != nil {
-		result = append(result, schema.Int64Validator{
-			Custom: frameworkvalidators.Int64ValidatorAtMost(int64(*maximum)),
+			Custom: frameworkvalidators.Int64ValidatorAtMost(maxInt),
 		})
 	}
 
 	return result
+}
+
+func (s *OASSchema) resolveInt64Bounds() (minInt int64, hasMin bool, maxInt int64, hasMax bool) {
+	var lowerBounds []exactBound
+	if s.exactLower != nil {
+		lowerBounds = []exactBound{*s.exactLower}
+	} else {
+		lowerBounds = extractExactLowerBounds(s.Schema)
+	}
+
+	var upperBounds []exactBound
+	if s.exactUpper != nil {
+		upperBounds = []exactBound{*s.exactUpper}
+	} else {
+		upperBounds = extractExactUpperBounds(s.Schema)
+	}
+
+	var lowerBound *big.Int
+	var lowerPosInf bool
+	for _, b := range lowerBounds {
+		if b.posInf {
+			lowerPosInf = true
+			break
+		}
+		if b.negInf || b.rat == nil {
+			continue
+		}
+		cand := integerLowerFromRat(b.rat, b.exclusive)
+		if lowerBound == nil || cand.Cmp(lowerBound) > 0 {
+			lowerBound = cand
+		}
+	}
+
+	var upperBound *big.Int
+	var upperNegInf bool
+	for _, b := range upperBounds {
+		if b.negInf {
+			upperNegInf = true
+			break
+		}
+		if b.posInf || b.rat == nil {
+			continue
+		}
+		cand := integerUpperFromRat(b.rat, b.exclusive)
+		if upperBound == nil || cand.Cmp(upperBound) < 0 {
+			upperBound = cand
+		}
+	}
+
+	minInt64Big := big.NewInt(math.MinInt64)
+	maxInt64Big := big.NewInt(math.MaxInt64)
+
+	// Any lower bound strictly above MaxInt64 or upper bound strictly below MinInt64 leaves no valid
+	// int64 values at all. Preserve the empty range via contradictory in-range bounds rather than
+	// dropping the constraint and accepting every integer.
+	if lowerPosInf || (lowerBound != nil && lowerBound.Cmp(maxInt64Big) > 0) ||
+		upperNegInf || (upperBound != nil && upperBound.Cmp(minInt64Big) < 0) {
+		slog.Warn("integer bounds leave no valid int64 values; emitting unsatisfiable range validators")
+		return math.MaxInt64, true, math.MinInt64, true
+	}
+
+	if lowerBound != nil && lowerBound.Cmp(minInt64Big) >= 0 {
+		minInt = lowerBound.Int64()
+		hasMin = true
+	}
+	if upperBound != nil && upperBound.Cmp(maxInt64Big) <= 0 {
+		maxInt = upperBound.Int64()
+		hasMax = true
+	}
+
+	return minInt, hasMin, maxInt, hasMax
+}
+
+func lowMinFloat(lowSchema *lowbase.Schema) (*yaml.Node, float64, bool) {
+	if lowSchema == nil || lowSchema.Minimum.IsEmpty() {
+		return nil, 0, false
+	}
+	return lowSchema.Minimum.ValueNode, lowSchema.Minimum.Value, true
+}
+
+func lowMaxFloat(lowSchema *lowbase.Schema) (*yaml.Node, float64, bool) {
+	if lowSchema == nil || lowSchema.Maximum.IsEmpty() {
+		return nil, 0, false
+	}
+	return lowSchema.Maximum.ValueNode, lowSchema.Maximum.Value, true
+}
+
+func lowExclusiveMinFloat(lowSchema *lowbase.Schema) (*yaml.Node, float64, bool) {
+	if lowSchema == nil || lowSchema.ExclusiveMinimum.IsEmpty() || lowSchema.ExclusiveMinimum.Value == nil || !lowSchema.ExclusiveMinimum.Value.IsB() {
+		return nil, 0, false
+	}
+	return lowSchema.ExclusiveMinimum.ValueNode, lowSchema.ExclusiveMinimum.Value.B, true
+}
+
+func lowExclusiveMaxFloat(lowSchema *lowbase.Schema) (*yaml.Node, float64, bool) {
+	if lowSchema == nil || lowSchema.ExclusiveMaximum.IsEmpty() || lowSchema.ExclusiveMaximum.Value == nil || !lowSchema.ExclusiveMaximum.Value.IsB() {
+		return nil, 0, false
+	}
+	return lowSchema.ExclusiveMaximum.ValueNode, lowSchema.ExclusiveMaximum.Value.B, true
+}
+
+func ratFromBound(highVal float64, lowNode *yaml.Node, lowVal float64, hasLow bool) (rat *big.Rat, posInf, negInf bool) {
+	if math.IsNaN(highVal) {
+		return nil, false, false
+	}
+	if math.IsInf(highVal, 1) {
+		return nil, true, false
+	}
+	if math.IsInf(highVal, -1) {
+		return nil, false, true
+	}
+	// When the parsed YAML/JSON node matches the high-level float64 value, parse the original
+	// literal so 64-bit integer limits like 9223372036854775807 are not rounded by float64.
+	if hasLow && lowNode != nil && lowNode.Value != "" && lowVal == highVal {
+		if r, ok := new(big.Rat).SetString(lowNode.Value); ok {
+			return r, false, false
+		}
+	}
+	return new(big.Rat).SetFloat64(highVal), false, false
+}
+
+func integerLowerFromRat(r *big.Rat, exclusive bool) *big.Int {
+	floor, rem := new(big.Int).DivMod(new(big.Int).Set(r.Num()), r.Denom(), new(big.Int))
+	if exclusive || rem.Sign() > 0 {
+		return floor.Add(floor, big.NewInt(1))
+	}
+	return floor
+}
+
+func integerUpperFromRat(r *big.Rat, exclusive bool) *big.Int {
+	floor, rem := new(big.Int).DivMod(new(big.Int).Set(r.Num()), r.Denom(), new(big.Int))
+	if exclusive && rem.Sign() == 0 {
+		return floor.Sub(floor, big.NewInt(1))
+	}
+	return floor
 }

@@ -4,6 +4,7 @@
 package oas_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-codegen-spec/code"
@@ -14,6 +15,7 @@ import (
 	"github.com/doitintl/terraform-plugin-codegen-openapi/internal/mapper/oas"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	"github.com/pb33f/libopenapi/orderedmap"
 )
@@ -621,7 +623,99 @@ func TestGetIntegerValidators(t *testing.T) {
 								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
 							},
 						},
-						SchemaDefinition: "int64validator.Between(123, 456)",
+						SchemaDefinition: "int64validator.Between(124, 456)",
+					},
+				},
+			},
+		},
+		"minimum-fractional-positive": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Minimum: new(float64(1.5)),
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(2)",
+					},
+				},
+			},
+		},
+		"maximum-fractional-negative": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Maximum: new(float64(-1.5)),
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(-2)",
+					},
+				},
+			},
+		},
+		"minimum-and-maximum-fractional-symmetric": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Minimum: new(float64(-1.5)),
+					Maximum: new(float64(1.5)),
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.Between(-1, 1)",
+					},
+				},
+			},
+		},
+		"minimum-and-maximum-fractional-inverted": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Minimum: new(float64(1.5)),
+					Maximum: new(float64(1.8)),
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(2)",
+					},
+				},
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(1)",
 					},
 				},
 			},
@@ -646,6 +740,142 @@ func TestGetIntegerValidators(t *testing.T) {
 				},
 			},
 		},
+		"maximum-float64-rounded-past-maxint64-omitted": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Maximum: new(float64(math.MaxInt64)),
+				},
+			},
+			expected: nil,
+		},
+		"minimum-exceeds-maxint64-empty-range": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:    []string{"integer"},
+					Minimum: new(float64(math.MaxInt64)),
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(9223372036854775807)",
+					},
+				},
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(-9223372036854775808)",
+					},
+				},
+			},
+		},
+		"exclusive-minimum-oas30-integer": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:             []string{"integer"},
+					Minimum:          new(float64(1)),
+					ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(2)",
+					},
+				},
+			},
+		},
+		"exclusive-maximum-oas30-integer": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:             []string{"integer"},
+					Maximum:          new(float64(10)),
+					ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(9)",
+					},
+				},
+			},
+		},
+		"exclusive-fractional-bounds-oas30": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:             []string{"integer"},
+					Minimum:          new(1.5),
+					Maximum:          new(1.5),
+					ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+					ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(2)",
+					},
+				},
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(1)",
+					},
+				},
+			},
+		},
+		"exclusive-bounds-oas31-and-tighter-combination": {
+			schema: oas.OASSchema{
+				Schema: &base.Schema{
+					Type:             []string{"integer"},
+					Minimum:          new(float64(1)),
+					ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 1, B: 5},
+					ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 1, B: 10},
+				},
+			},
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.Between(6, 9)",
+					},
+				},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -656,6 +886,433 @@ func TestGetIntegerValidators(t *testing.T) {
 			got := testCase.schema.GetIntegerValidators()
 
 			if diff := cmp.Diff(got, testCase.expected); diff != "" {
+				t.Errorf("unexpected difference: %s", diff)
+			}
+		})
+	}
+}
+
+func TestGetIntegerValidators_Int64LimitsFromYAML(t *testing.T) {
+	t.Parallel()
+
+	specYAML := `openapi: 3.1.0
+info:
+  title: int64 bounds
+  version: "1.0"
+components:
+  schemas:
+    ExactMaxInt64:
+      type: integer
+      format: int64
+      maximum: 9223372036854775807
+    ExactMinInt64:
+      type: integer
+      format: int64
+      minimum: -9223372036854775808
+    MinExceedsMaxInt64:
+      type: integer
+      format: int64
+      minimum: 9223372036854775808
+    MaxBelowMinInt64:
+      type: integer
+      format: int64
+      maximum: -9223372036854775809
+    ExclusiveMinMaxInt64:
+      type: integer
+      format: int64
+      exclusiveMinimum: 9223372036854775807
+    ExclusiveMaxMinInt64:
+      type: integer
+      format: int64
+      exclusiveMaximum: -9223372036854775808
+    ExclusiveMinJustBelowMax:
+      type: integer
+      format: int64
+      exclusiveMinimum: 9223372036854775806
+    ExclusiveMaxJustAboveMin:
+      type: integer
+      format: int64
+      exclusiveMaximum: -9223372036854775807
+    VacuousMinBelowMinInt64:
+      type: integer
+      format: int64
+      minimum: -9223372036854775809
+    VacuousMaxAboveMaxInt64:
+      type: integer
+      format: int64
+      maximum: 9223372036854775808
+`
+	spec30YAML := `openapi: 3.0.3
+info:
+  title: int64 bounds 3.0
+  version: "1.0"
+components:
+  schemas:
+    ExclusiveMinMaxInt64OAS30:
+      type: integer
+      format: int64
+      minimum: 9223372036854775807
+      exclusiveMinimum: true
+    ExclusiveMaxMinInt64OAS30:
+      type: integer
+      format: int64
+      maximum: -9223372036854775808
+      exclusiveMaximum: true
+`
+	doc, err := libopenapi.NewDocument([]byte(specYAML))
+	if err != nil {
+		t.Fatalf("unexpected error creating document: %v", err)
+	}
+	model, err := doc.BuildV3Model()
+	if err != nil {
+		t.Fatalf("unexpected error building v3 model: %v", err)
+	}
+
+	doc30, err := libopenapi.NewDocument([]byte(spec30YAML))
+	if err != nil {
+		t.Fatalf("unexpected error creating 3.0 document: %v", err)
+	}
+	model30, err := doc30.BuildV3Model()
+	if err != nil {
+		t.Fatalf("unexpected error building 3.0 model: %v", err)
+	}
+
+	emptyRangeValidators := []schema.Int64Validator{
+		{
+			Custom: &schema.CustomValidator{
+				Imports: []code.Import{
+					{
+						Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+					},
+				},
+				SchemaDefinition: "int64validator.AtLeast(9223372036854775807)",
+			},
+		},
+		{
+			Custom: &schema.CustomValidator{
+				Imports: []code.Import{
+					{
+						Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+					},
+				},
+				SchemaDefinition: "int64validator.AtMost(-9223372036854775808)",
+			},
+		},
+	}
+
+	testCases := map[string]struct {
+		schemaName string
+		useOAS30   bool
+		expected   []schema.Int64Validator
+	}{
+		"exact maxInt64 recovered from YAML node": {
+			schemaName: "ExactMaxInt64",
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(9223372036854775807)",
+					},
+				},
+			},
+		},
+		"exact minInt64 recovered from YAML node": {
+			schemaName: "ExactMinInt64",
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(-9223372036854775808)",
+					},
+				},
+			},
+		},
+		"minimum above maxInt64 emits unsatisfiable range instead of dropping": {
+			schemaName: "MinExceedsMaxInt64",
+			expected:   emptyRangeValidators,
+		},
+		"maximum below minInt64 emits unsatisfiable range instead of dropping": {
+			schemaName: "MaxBelowMinInt64",
+			expected:   emptyRangeValidators,
+		},
+		"OAS 3.1 exclusiveMinimum maxInt64 emits unsatisfiable range": {
+			schemaName: "ExclusiveMinMaxInt64",
+			expected:   emptyRangeValidators,
+		},
+		"OAS 3.0 exclusiveMinimum maxInt64 emits unsatisfiable range": {
+			schemaName: "ExclusiveMinMaxInt64OAS30",
+			useOAS30:   true,
+			expected:   emptyRangeValidators,
+		},
+		"OAS 3.1 exclusiveMaximum minInt64 emits unsatisfiable range": {
+			schemaName: "ExclusiveMaxMinInt64",
+			expected:   emptyRangeValidators,
+		},
+		"OAS 3.0 exclusiveMaximum minInt64 emits unsatisfiable range": {
+			schemaName: "ExclusiveMaxMinInt64OAS30",
+			useOAS30:   true,
+			expected:   emptyRangeValidators,
+		},
+		"exclusiveMinimum maxInt64-1 tightens cleanly to maxInt64": {
+			schemaName: "ExclusiveMinJustBelowMax",
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtLeast(9223372036854775807)",
+					},
+				},
+			},
+		},
+		"exclusiveMaximum minInt64+1 tightens cleanly to minInt64": {
+			schemaName: "ExclusiveMaxJustAboveMin",
+			expected: []schema.Int64Validator{
+				{
+					Custom: &schema.CustomValidator{
+						Imports: []code.Import{
+							{
+								Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator",
+							},
+						},
+						SchemaDefinition: "int64validator.AtMost(-9223372036854775808)",
+					},
+				},
+			},
+		},
+		"vacuous minimum below minInt64 omitted": {
+			schemaName: "VacuousMinBelowMinInt64",
+			expected:   nil,
+		},
+		"vacuous maximum above maxInt64 omitted": {
+			schemaName: "VacuousMaxAboveMaxInt64",
+			expected:   nil,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			targetModel := model
+			if testCase.useOAS30 {
+				targetModel = model30
+			}
+			proxy, ok := targetModel.Model.Components.Schemas.Get(testCase.schemaName)
+			if !ok {
+				t.Fatalf("schema %q not found", testCase.schemaName)
+			}
+			s, schemaErr := oas.BuildSchema(proxy, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+			if schemaErr != nil {
+				t.Fatalf("unexpected BuildSchema error: %v", schemaErr)
+			}
+
+			got := s.GetIntegerValidators()
+			if diff := cmp.Diff(got, testCase.expected); diff != "" {
+				t.Errorf("unexpected difference: %s", diff)
+			}
+		})
+	}
+}
+
+func TestBuildSchema_AllOfExactInt64BoundsFromYAML(t *testing.T) {
+	t.Parallel()
+
+	specYAML := `openapi: 3.1.0
+info:
+  title: allOf exact int64 bounds
+  version: "1.0"
+components:
+  schemas:
+    MinTargetLow:
+      type: integer
+      format: int64
+      minimum: 9007199254740992
+    MinTargetHigh:
+      type: integer
+      format: int64
+      minimum: 9007199254740993
+    PlainInt:
+      type: integer
+      format: int64
+    MaxTargetHigh:
+      type: integer
+      format: int64
+      maximum: 9007199254740993
+    MaxTargetLow:
+      type: integer
+      format: int64
+      maximum: 9007199254740992
+    AllOfSiblingMinWins:
+      type: object
+      properties:
+        val:
+          minimum: 9007199254740993
+          allOf:
+            - $ref: '#/components/schemas/MinTargetLow'
+    AllOfTargetMinWins:
+      type: object
+      properties:
+        val:
+          minimum: 9007199254740992
+          allOf:
+            - $ref: '#/components/schemas/MinTargetHigh'
+    AllOfSiblingMaxWins:
+      type: object
+      properties:
+        val:
+          maximum: 9007199254740992
+          allOf:
+            - $ref: '#/components/schemas/MaxTargetHigh'
+    AllOfTargetMaxWins:
+      type: object
+      properties:
+        val:
+          maximum: 9007199254740993
+          allOf:
+            - $ref: '#/components/schemas/MaxTargetLow'
+    AllOfOnlySiblingMin:
+      type: object
+      properties:
+        val:
+          minimum: 9007199254740993
+          allOf:
+            - $ref: '#/components/schemas/PlainInt'
+    AllOfNestedChainPreservesExactBound:
+      type: object
+      properties:
+        val:
+          description: outer description
+          allOf:
+            - minimum: 9007199254740993
+              allOf:
+                - $ref: '#/components/schemas/MinTargetLow'
+    AllOfArrayExactItemMin:
+      type: object
+      properties:
+        val:
+          items:
+            minimum: 9007199254740993
+          allOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/MinTargetLow'
+`
+	doc, err := libopenapi.NewDocument([]byte(specYAML))
+	if err != nil {
+		t.Fatalf("unexpected error creating document: %v", err)
+	}
+	model, err := doc.BuildV3Model()
+	if err != nil {
+		t.Fatalf("unexpected error building v3 model: %v", err)
+	}
+
+	int64Import := []code.Import{{Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator"}}
+	listImport := []code.Import{
+		{Path: "github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"},
+		{Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator"},
+	}
+
+	intValAttr := func(def string, desc ...string) attrmapper.ResourceAttributes {
+		var d *string
+		if len(desc) > 0 {
+			d = new(desc[0])
+		}
+		return attrmapper.ResourceAttributes{
+			&attrmapper.ResourceInt64Attribute{
+				Name:                     "val",
+				ComputedOptionalRequired: schema.ComputedOptional,
+				Description:              d,
+				Validators: []schema.Int64Validator{
+					{
+						Custom: &schema.CustomValidator{
+							Imports:          int64Import,
+							SchemaDefinition: def,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	testCases := map[string]struct {
+		schemaName string
+		expected   attrmapper.ResourceAttributes
+	}{
+		"sibling stricter minimum above 2^53 wins": {
+			schemaName: "AllOfSiblingMinWins",
+			expected:   intValAttr("int64validator.AtLeast(9007199254740993)"),
+		},
+		"target stricter minimum above 2^53 wins": {
+			schemaName: "AllOfTargetMinWins",
+			expected:   intValAttr("int64validator.AtLeast(9007199254740993)"),
+		},
+		"sibling stricter maximum above 2^53 wins": {
+			schemaName: "AllOfSiblingMaxWins",
+			expected:   intValAttr("int64validator.AtMost(9007199254740992)"),
+		},
+		"target stricter maximum above 2^53 wins": {
+			schemaName: "AllOfTargetMaxWins",
+			expected:   intValAttr("int64validator.AtMost(9007199254740992)"),
+		},
+		"sibling minimum above 2^53 on unbounded target preserved": {
+			schemaName: "AllOfOnlySiblingMin",
+			expected:   intValAttr("int64validator.AtLeast(9007199254740993)"),
+		},
+		"nested allOf chain preserves exact winning bound": {
+			schemaName: "AllOfNestedChainPreservesExactBound",
+			expected:   intValAttr("int64validator.AtLeast(9007199254740993)", "outer description"),
+		},
+		"allOf array item sibling minimum above 2^53 wins": {
+			schemaName: "AllOfArrayExactItemMin",
+			expected: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceListAttribute{
+					Name:                     "val",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					ElementType:              schema.ElementType{Int64: &schema.Int64Type{}},
+					Validators: []schema.ListValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports:          listImport,
+								SchemaDefinition: "listvalidator.ValueInt64sAre(\nint64validator.AtLeast(9007199254740993),\n)",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			proxy, ok := model.Model.Components.Schemas.Get(testCase.schemaName)
+			if !ok {
+				t.Fatalf("schema %q not found", testCase.schemaName)
+			}
+			built, schemaErr := oas.BuildSchema(proxy, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+			if schemaErr != nil {
+				t.Fatalf("unexpected BuildSchema error: %v", schemaErr)
+			}
+
+			attrs, attrErr := built.BuildResourceAttributes()
+			if attrErr != nil {
+				t.Fatalf("unexpected BuildResourceAttributes error: %v", attrErr)
+			}
+
+			if diff := cmp.Diff(attrs, testCase.expected); diff != "" {
 				t.Errorf("unexpected difference: %s", diff)
 			}
 		})

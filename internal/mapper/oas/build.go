@@ -7,11 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
+	"runtime"
 	"slices"
 	"strconv"
+	"sync"
+	"weak"
 
 	"github.com/doitintl/terraform-plugin-codegen-openapi/internal/mapper/util"
 
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	high "github.com/pb33f/libopenapi/datamodel/high/v3"
 	"github.com/pb33f/libopenapi/orderedmap"
@@ -110,12 +115,54 @@ func getSchemaFromMediaType(mediaTypes *orderedmap.Map[string, *high.MediaType],
 	return nil, ErrSchemaNotFound
 }
 
+type exactBound struct {
+	rat       *big.Rat // nil only when posInf or negInf is true
+	posInf    bool
+	negInf    bool
+	floatVal  float64
+	exclusive bool
+	oas31     bool
+}
+
+type schemaMeta struct {
+	isStringableMultiType bool
+	lower                 *exactBound
+	upper                 *exactBound
+}
+
+var schemaMetaStore sync.Map // map[weak.Pointer[base.Schema]]schemaMeta
+
+func lookupSchemaMeta(s *base.Schema) schemaMeta {
+	if s == nil {
+		return schemaMeta{}
+	}
+	if v, ok := schemaMetaStore.Load(weak.Make(s)); ok {
+		if meta, ok := v.(schemaMeta); ok {
+			return meta
+		}
+	}
+	return schemaMeta{}
+}
+
+func storeSchemaMeta(s *base.Schema, meta schemaMeta) {
+	if s == nil || (!meta.isStringableMultiType && meta.lower == nil && meta.upper == nil) {
+		return
+	}
+	key := weak.Make(s)
+	_, loaded := schemaMetaStore.Swap(key, meta)
+	if !loaded {
+		runtime.AddCleanup(s, func(k weak.Pointer[base.Schema]) {
+			schemaMetaStore.Delete(k)
+		}, key)
+	}
+}
+
 // BuildSchema will build a schema from a schema proxy. It can also handle nullable schemas/types,
 // implemented with oneOf/anyOf OAS keywords or an array on the "type" property
 func BuildSchema(proxy *base.SchemaProxy, schemaOpts SchemaOpts, globalOpts GlobalSchemaOpts) (*OASSchema, *SchemaError) {
 	resp := OASSchema{}
 
-	s, err := buildSchemaProxy(proxy)
+	s, proxyStringable, err := buildSchemaProxy(proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -124,13 +171,17 @@ func BuildSchema(proxy *base.SchemaProxy, schemaOpts SchemaOpts, globalOpts Glob
 	resp.GlobalSchemaOpts = globalOpts
 	resp.Schema = s
 
-	oasType, err := retrieveType(resp.Schema)
+	oasType, typeStringable, err := retrieveType(resp.Schema)
 	if err != nil {
 		return nil, err
 	}
 
+	meta := lookupSchemaMeta(s)
 	resp.Type = oasType
 	resp.Format = resp.Schema.Format
+	resp.isStringableMultiType = proxyStringable || typeStringable || meta.isStringableMultiType
+	resp.exactLower = meta.lower
+	resp.exactUpper = meta.upper
 
 	return &resp, nil
 }
@@ -143,100 +194,122 @@ func BuildSchema(proxy *base.SchemaProxy, schemaOpts SchemaOpts, globalOpts Glob
 // # Any other combinations of allOf, anyOf, or oneOf will return a SchemaError
 //
 // [schema composition]: https://json-schema.org/understanding-json-schema/reference/combining
-func buildSchemaProxy(proxy *base.SchemaProxy) (*base.Schema, *SchemaError) {
+func buildSchemaProxy(proxy *base.SchemaProxy) (*base.Schema, bool, *SchemaError) {
 	s, err := proxy.BuildSchema()
 	if err != nil {
-		return nil, SchemaErrorFromProxy(fmt.Errorf("failed to build schema proxy - %w", err), proxy)
+		return nil, false, SchemaErrorFromProxy(fmt.Errorf("failed to build schema proxy - %w", err), proxy)
 	}
 
 	// If there are no schema composition keywords, return the schema
 	if len(s.AllOf) == 0 && len(s.AnyOf) == 0 && len(s.OneOf) == 0 {
-		return s, nil
+		return s, lookupSchemaMeta(s).isStringableMultiType, nil
 	}
 
 	if len(s.AnyOf) > 0 {
 		if len(s.AnyOf) == 2 {
-			schema, err := getMultiTypeSchema(s, s.AnyOf[0], s.AnyOf[1])
+			schema, isStringable, err := getMultiTypeSchema(s, s.AnyOf[0], s.AnyOf[1])
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 
-			return schema, nil
+			return schema, isStringable, nil
 		}
 
 		// Dynamic type currently not supported
-		return nil, SchemaErrorFromNode(fmt.Errorf("found %d anyOf subschema(s), schema composition is currently not supported", len(s.AnyOf)), s, AnyOf)
+		return nil, false, SchemaErrorFromNode(fmt.Errorf("found %d anyOf subschema(s), schema composition is currently not supported", len(s.AnyOf)), s, AnyOf)
 	}
 
 	if len(s.OneOf) > 0 {
 		if len(s.OneOf) == 2 {
-			schema, err := getMultiTypeSchema(s, s.OneOf[0], s.OneOf[1])
+			schema, isStringable, err := getMultiTypeSchema(s, s.OneOf[0], s.OneOf[1])
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 
-			return schema, nil
+			return schema, isStringable, nil
 		}
 
 		// Dynamic type currently not supported
-		return nil, SchemaErrorFromNode(fmt.Errorf("found %d oneOf subschema(s), schema composition is currently not supported", len(s.OneOf)), s, OneOf)
+		return nil, false, SchemaErrorFromNode(fmt.Errorf("found %d oneOf subschema(s), schema composition is currently not supported", len(s.OneOf)), s, OneOf)
 	}
 
 	// If there is just one allOf, we can use it as the schema, with any keywords
 	// set alongside the allOf overlaid on top of it.
 	if len(s.AllOf) == 1 {
-		allOfSchema, err := buildSchemaProxy(s.AllOf[0])
+		allOfSchema, isStringable, err := buildSchemaProxy(s.AllOf[0])
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
-		return overlaySiblings(s, allOfSchema, overlayTypeInfo)
+		overlaid, err := overlaySiblings(s, allOfSchema, overlayTypeInfo)
+		return overlaid, isStringable, err
 	}
 
 	// Combining multiple allOf schemas and their properties is possible here, but currently not supported
 	// See: https://github.com/doitintl/terraform-plugin-codegen-openapi/issues/56
-	return nil, SchemaErrorFromNode(fmt.Errorf("found %d allOf subschema(s), schema composition is currently not supported", len(s.AllOf)), s, AllOf)
+	return nil, false, SchemaErrorFromNode(fmt.Errorf("found %d allOf subschema(s), schema composition is currently not supported", len(s.AllOf)), s, AllOf)
 }
 
 // getMultiTypeSchema will check the types of both schemas provided and will return the non-null schema, with any
 // keywords set alongside the oneOf/anyOf on the composing schema overlaid on top of it. If a null schema type is not
 // detected, an error will be returned as multi-types are not supported
-func getMultiTypeSchema(composer *base.Schema, proxyOne *base.SchemaProxy, proxyTwo *base.SchemaProxy) (*base.Schema, *SchemaError) {
-	firstSchema, err := buildSchemaProxy(proxyOne)
+func getMultiTypeSchema(composer *base.Schema, proxyOne *base.SchemaProxy, proxyTwo *base.SchemaProxy) (*base.Schema, bool, *SchemaError) {
+	firstSchema, firstProxyStringable, err := buildSchemaProxy(proxyOne)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	secondSchema, err := buildSchemaProxy(proxyTwo)
+	secondSchema, secondProxyStringable, err := buildSchemaProxy(proxyTwo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	firstType, err := retrieveType(firstSchema)
+	firstType, firstTypeStringable, err := retrieveType(firstSchema)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	secondType, err := retrieveType(secondSchema)
+	secondType, secondTypeStringable, err := retrieveType(secondSchema)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	// Check for null type, if found, return the other type
+	// Check for null type, if found, return the other type while preserving any stringable union status
+	// from the non-null branch (e.g. anyOf: [null, anyOf(string, integer)]).
 	if firstType == util.OAS_type_null {
-		return overlaySiblings(composer, secondSchema, dontOverlayTypeInfo)
+		overlaid, err := overlaySiblings(composer, secondSchema, dontOverlayTypeInfo)
+		return overlaid, secondProxyStringable || secondTypeStringable, err
 	} else if secondType == util.OAS_type_null {
-		return overlaySiblings(composer, firstSchema, dontOverlayTypeInfo)
+		overlaid, err := overlaySiblings(composer, firstSchema, dontOverlayTypeInfo)
+		return overlaid, firstProxyStringable || firstTypeStringable, err
 	}
 
-	// Check for string type, if the other type can be represented as a string, return the string type
+	// Check for string type, if the other type can be represented as a string, return the string type.
+	// Strip string-branch-only validation keywords (enum, pattern, minLength, maxLength) because they
+	// apply only to the string branch and would reject valid values from the numeric/boolean branch;
+	// composing-schema siblings overlaid afterward still apply to the whole union.
 	if firstType == util.OAS_type_string && isStringableType(secondType) {
-		return overlaySiblings(composer, firstSchema, dontOverlayTypeInfo)
+		overlaid, err := overlaySiblings(composer, stripStringBranchValidators(firstSchema), dontOverlayTypeInfo)
+		return overlaid, true, err
 	} else if secondType == util.OAS_type_string && isStringableType(firstType) {
-		return overlaySiblings(composer, secondSchema, dontOverlayTypeInfo)
+		overlaid, err := overlaySiblings(composer, stripStringBranchValidators(secondSchema), dontOverlayTypeInfo)
+		return overlaid, true, err
 	}
 
-	return nil, SchemaErrorFromNode(fmt.Errorf("[%s %s] - %w", firstType, secondType, ErrMultiTypeSchema), firstSchema, Type)
+	return nil, false, SchemaErrorFromNode(fmt.Errorf("[%s %s] - %w", firstType, secondType, ErrMultiTypeSchema), firstSchema, Type)
+}
+
+func stripStringBranchValidators(s *base.Schema) *base.Schema {
+	if s == nil {
+		return nil
+	}
+	stripped := *s
+	stripped.Enum = nil
+	stripped.Pattern = ""
+	stripped.MinLength = nil
+	stripped.MaxLength = nil
+	storeSchemaMeta(&stripped, lookupSchemaMeta(s))
+	return &stripped
 }
 
 // Arguments for overlaySiblings' allowTypeInfo parameter.
@@ -257,21 +330,21 @@ const (
 // examples, extensions and so on -- is deliberately dropped, because carrying it would have no observable effect.
 //
 // Merge rules:
-//   - description, deprecated, default, enum, pattern and the numeric/size constraints: the composing schema wins
-//     when it sets them. allOf is formally an intersection, so a composing schema that widens a bound is
-//     technically incorrect here, but in practice these siblings are only ever written to refine the referenced
-//     schema at one use site, and they feed generated Terraform validators rather than a validator of record.
+//   - description, deprecated, default, enum, pattern and length/size constraints: the composing schema wins
+//     when it sets them.
+//   - minimum, exclusiveMinimum, maximum, exclusiveMaximum: intersected across resolved and composing schemas.
+//     In OpenAPI 3.0 boolean exclusiveMinimum/exclusiveMaximum belong only to the bound declared in the same
+//     schema, whereas in OpenAPI 3.1 numeric exclusive bounds are independent endpoints; the stricter lower and
+//     upper bounds win without leaking a schema's exclusive boolean onto the other schema's endpoint.
 //   - required: unioned, never replaced. Replacing would discard the referenced schema's own required list and
 //     silently demote real attributes from required to computed_optional.
 //   - properties: merged into a fresh map, with the composing schema winning on key collisions.
 //   - type: only fills a gap. `type` selects which attribute kind is generated, and because allOf is an
 //     intersection a type declared on both sides has to agree -- so when they disagree the $ref target is the
 //     authoritative one and overriding it would generate the wrong kind of attribute.
-//   - properties present on both sides, and items/additionalProperties: composed recursively rather than
-//     replaced. Replacing them would discard the referenced schema's nested constraints, and would break outright
-//     for the usual refinement shape -- a composing schema that adds `maxLength` to an item, or `deprecated` to
-//     one property, without repeating the type the $ref already supplies. Replacement would leave those nested
-//     schemas typeless and the whole attribute would be dropped.
+//   - properties, patternProperties, items, prefixItems and additionalProperties: composed/preserved cleanly
+//     rather than dropped or replaced. Replacing properties/items/additionalProperties would discard the referenced
+//     schema's nested constraints, and dropping patternProperties or prefixItems would break guards checking them.
 //
 // overlaySiblings never mutates either argument. libopenapi caches one *base.Schema per $ref target and hands the
 // same pointer to every reference site, so writing through resolved would leak these keywords into unrelated
@@ -313,6 +386,17 @@ func overlaySiblings(composer *base.Schema, resolved *base.Schema, allowTypeInfo
 
 		merged.Properties = mergedProperties
 	}
+	if orderedmap.Len(composer.PatternProperties) > 0 {
+		mergedPatternProperties := orderedmap.New[string, *base.SchemaProxy]()
+		for pattern, proxy := range resolved.PatternProperties.FromOldest() {
+			mergedPatternProperties.Set(pattern, proxy)
+		}
+		for pattern, proxy := range composer.PatternProperties.FromOldest() {
+			mergedPatternProperties.Set(pattern, proxy)
+		}
+
+		merged.PatternProperties = mergedPatternProperties
+	}
 	if len(composer.Required) > 0 {
 		merged.Required = unionRequired(resolved.Required, composer.Required)
 	}
@@ -332,6 +416,17 @@ func overlaySiblings(composer *base.Schema, resolved *base.Schema, allowTypeInfo
 
 		merged.Items = mergedItems
 	}
+	if len(composer.PrefixItems) > 0 {
+		mergedPrefixItems := make([]*base.SchemaProxy, max(len(resolved.PrefixItems), len(composer.PrefixItems)))
+		copy(mergedPrefixItems, resolved.PrefixItems)
+		copy(mergedPrefixItems, composer.PrefixItems)
+		merged.PrefixItems = mergedPrefixItems
+	}
+
+	mergedMeta := lookupSchemaMeta(resolved)
+	if lookupSchemaMeta(composer).isStringableMultiType {
+		mergedMeta.isStringableMultiType = true
+	}
 
 	// Validation.
 	if len(composer.Enum) > 0 {
@@ -340,11 +435,15 @@ func overlaySiblings(composer *base.Schema, resolved *base.Schema, allowTypeInfo
 	if composer.Pattern != "" {
 		merged.Pattern = composer.Pattern
 	}
-	if composer.Minimum != nil {
-		merged.Minimum = composer.Minimum
+	if composer.Minimum != nil || composer.ExclusiveMinimum != nil {
+		bestLower := mergeExactBounds(extractExactLowerBounds(resolved), extractExactLowerBounds(composer), false)
+		merged.Minimum, merged.ExclusiveMinimum = exactBoundToSchemaFields(bestLower)
+		mergedMeta.lower = bestLower
 	}
-	if composer.Maximum != nil {
-		merged.Maximum = composer.Maximum
+	if composer.Maximum != nil || composer.ExclusiveMaximum != nil {
+		bestUpper := mergeExactBounds(extractExactUpperBounds(resolved), extractExactUpperBounds(composer), true)
+		merged.Maximum, merged.ExclusiveMaximum = exactBoundToSchemaFields(bestUpper)
+		mergedMeta.upper = bestUpper
 	}
 	if composer.MinLength != nil {
 		merged.MinLength = composer.MinLength
@@ -368,7 +467,141 @@ func overlaySiblings(composer *base.Schema, resolved *base.Schema, allowTypeInfo
 		merged.MaxProperties = composer.MaxProperties
 	}
 
+	storeSchemaMeta(&merged, mergedMeta)
+
 	return &merged, nil
+}
+
+func extractExactLowerBounds(s *base.Schema) []exactBound {
+	if s == nil {
+		return nil
+	}
+	if meta := lookupSchemaMeta(s); meta.lower != nil {
+		return []exactBound{*meta.lower}
+	}
+
+	lowSchema := s.GoLow()
+	var bounds []exactBound
+
+	if s.Minimum != nil {
+		lowNode, lowVal, hasLow := lowMinFloat(lowSchema)
+		if b, ok := makeExactBound(*s.Minimum, lowNode, lowVal, hasLow, s.ExclusiveMinimum != nil && s.ExclusiveMinimum.IsA() && s.ExclusiveMinimum.A, false); ok {
+			bounds = append(bounds, b)
+		}
+	}
+	if s.ExclusiveMinimum != nil && s.ExclusiveMinimum.IsB() {
+		lowNode, lowVal, hasLow := lowExclusiveMinFloat(lowSchema)
+		if b, ok := makeExactBound(s.ExclusiveMinimum.B, lowNode, lowVal, hasLow, true, true); ok {
+			bounds = append(bounds, b)
+		}
+	}
+
+	return bounds
+}
+
+func extractExactUpperBounds(s *base.Schema) []exactBound {
+	if s == nil {
+		return nil
+	}
+	if meta := lookupSchemaMeta(s); meta.upper != nil {
+		return []exactBound{*meta.upper}
+	}
+
+	lowSchema := s.GoLow()
+	var bounds []exactBound
+
+	if s.Maximum != nil {
+		lowNode, lowVal, hasLow := lowMaxFloat(lowSchema)
+		if b, ok := makeExactBound(*s.Maximum, lowNode, lowVal, hasLow, s.ExclusiveMaximum != nil && s.ExclusiveMaximum.IsA() && s.ExclusiveMaximum.A, false); ok {
+			bounds = append(bounds, b)
+		}
+	}
+	if s.ExclusiveMaximum != nil && s.ExclusiveMaximum.IsB() {
+		lowNode, lowVal, hasLow := lowExclusiveMaxFloat(lowSchema)
+		if b, ok := makeExactBound(s.ExclusiveMaximum.B, lowNode, lowVal, hasLow, true, true); ok {
+			bounds = append(bounds, b)
+		}
+	}
+
+	return bounds
+}
+
+func makeExactBound(highVal float64, lowNode *yaml.Node, lowVal float64, hasLow bool, exclusive, oas31 bool) (exactBound, bool) {
+	r, posInf, negInf := ratFromBound(highVal, lowNode, lowVal, hasLow)
+	if !posInf && !negInf && r == nil {
+		return exactBound{}, false
+	}
+	return exactBound{
+		rat:       r,
+		posInf:    posInf,
+		negInf:    negInf,
+		floatVal:  highVal,
+		exclusive: exclusive,
+		oas31:     oas31,
+	}, true
+}
+
+func compareExactBoundVal(a, b exactBound) int {
+	aRank := 0
+	if a.negInf {
+		aRank = -1
+	} else if a.posInf {
+		aRank = 1
+	}
+	bRank := 0
+	if b.negInf {
+		bRank = -1
+	} else if b.posInf {
+		bRank = 1
+	}
+	if aRank != bRank {
+		if aRank < bRank {
+			return -1
+		}
+		return 1
+	}
+	if aRank != 0 {
+		return 0
+	}
+	return a.rat.Cmp(b.rat)
+}
+
+func mergeExactBounds(a, b []exactBound, isUpper bool) *exactBound {
+	var best exactBound
+	hasBest := false
+
+	for _, bounds := range [][]exactBound{a, b} {
+		for _, cand := range bounds {
+			if !hasBest {
+				best = cand
+				hasBest = true
+				continue
+			}
+			cmpVal := compareExactBoundVal(cand, best)
+			stricter := (isUpper && cmpVal < 0) || (!isUpper && cmpVal > 0)
+			if stricter || (cmpVal == 0 && cand.exclusive && !best.exclusive) {
+				best = cand
+			}
+		}
+	}
+
+	if !hasBest {
+		return nil
+	}
+	return &best
+}
+
+func exactBoundToSchemaFields(b *exactBound) (*float64, *base.DynamicValue[bool, float64]) {
+	if b == nil {
+		return nil, nil
+	}
+	if !b.exclusive {
+		return new(b.floatVal), nil
+	}
+	if b.oas31 {
+		return nil, &base.DynamicValue[bool, float64]{N: 1, B: b.floatVal}
+	}
+	return new(b.floatVal), &base.DynamicValue[bool, float64]{N: 0, A: true}
 }
 
 // mergeProperties returns a new ordered map holding the resolved subschema's properties followed by the composing
@@ -420,12 +653,12 @@ func mergeDynamicValue(resolved *base.DynamicValue[*base.SchemaProxy, bool], com
 // for the nested schemas -- colliding properties, items, additionalProperties -- where a composing schema refines
 // the $ref target rather than replacing it wholesale.
 func composeProxies(composerProxy *base.SchemaProxy, resolvedProxy *base.SchemaProxy) (*base.SchemaProxy, *SchemaError) {
-	composerSchema, err := buildSchemaProxy(composerProxy)
+	composerSchema, composerStringable, err := buildSchemaProxy(composerProxy)
 	if err != nil {
 		return nil, err
 	}
 
-	resolvedSchema, err := buildSchemaProxy(resolvedProxy)
+	resolvedSchema, resolvedStringable, err := buildSchemaProxy(resolvedProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -433,6 +666,16 @@ func composeProxies(composerProxy *base.SchemaProxy, resolvedProxy *base.SchemaP
 	composedSchema, err := overlaySiblings(composerSchema, resolvedSchema, overlayTypeInfo)
 	if err != nil {
 		return nil, err
+	}
+
+	if composerStringable || resolvedStringable {
+		meta := lookupSchemaMeta(composedSchema)
+		if composedSchema == resolvedSchema || composedSchema == composerSchema {
+			cloned := *composedSchema
+			composedSchema = &cloned
+		}
+		meta.isStringableMultiType = true
+		storeSchemaMeta(composedSchema, meta)
 	}
 
 	return base.CreateSchemaProxy(composedSchema), nil
@@ -453,36 +696,37 @@ func unionRequired(resolved []string, composer []string) []string {
 	return merged
 }
 
-// retrieveType will return the JSON schema type. Support for multi-types is restricted to combinations of "null" and another type, i.e. ["null", "string"]
-func retrieveType(schema *base.Schema) (string, *SchemaError) {
+// retrieveType will return the JSON schema type. Support for multi-types is restricted to combinations of "null" and another type, i.e. ["null", "string"],
+// or "string" paired with a stringable primitive type.
+func retrieveType(schema *base.Schema) (string, bool, *SchemaError) {
 	switch len(schema.Type) {
 	case 0:
 		// Properties are only valid applying to objects, it's possible tools might omit the type
 		// https://github.com/doitintl/terraform-plugin-codegen-openapi/issues/79
 		if schema.Properties != nil && schema.Properties.Len() > 0 {
-			return util.OAS_type_object, nil
+			return util.OAS_type_object, false, nil
 		}
 
-		return "", SchemaErrorFromProxy(errors.New("no 'type' array or supported allOf, oneOf, anyOf constraint - attribute cannot be created"), schema.ParentProxy)
+		return "", false, SchemaErrorFromProxy(errors.New("no 'type' array or supported allOf, oneOf, anyOf constraint - attribute cannot be created"), schema.ParentProxy)
 	case 1:
-		return schema.Type[0], nil
+		return schema.Type[0], false, nil
 	case 2:
 		// Check for null type, if found, return the other type
 		if schema.Type[0] == util.OAS_type_null {
-			return schema.Type[1], nil
+			return schema.Type[1], false, nil
 		} else if schema.Type[1] == util.OAS_type_null {
-			return schema.Type[0], nil
+			return schema.Type[0], false, nil
 		}
 
 		// Check for string type, if the other type can be represented as a string, return the string type
 		if schema.Type[0] == util.OAS_type_string && isStringableType(schema.Type[1]) {
-			return schema.Type[0], nil
+			return schema.Type[0], true, nil
 		} else if schema.Type[1] == util.OAS_type_string && isStringableType(schema.Type[0]) {
-			return schema.Type[1], nil
+			return schema.Type[1], true, nil
 		}
 	}
 
-	return "", SchemaErrorFromNode(fmt.Errorf("%v - %w", schema.Type, ErrMultiTypeSchema), schema, Type)
+	return "", false, SchemaErrorFromNode(fmt.Errorf("%v - %w", schema.Type, ErrMultiTypeSchema), schema, Type)
 }
 
 func isStringableType(t string) bool {

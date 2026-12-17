@@ -20,6 +20,10 @@ type OASSchema struct {
 	Format string
 	Schema *base.Schema
 
+	isStringableMultiType bool
+	exactLower            *exactBound
+	exactUpper            *exactBound
+
 	GlobalSchemaOpts GlobalSchemaOpts
 	SchemaOpts       SchemaOpts
 }

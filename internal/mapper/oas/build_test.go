@@ -1749,6 +1749,318 @@ func TestBuildSchema_AllOfSchemaComposition(t *testing.T) {
 	}
 }
 
+func TestBuildSchema_AllOfNumericBounds(t *testing.T) {
+	t.Parallel()
+
+	float64Import := []code.Import{{Path: "github.com/hashicorp/terraform-plugin-framework-validators/float64validator"}}
+	int64Import := []code.Import{{Path: "github.com/hashicorp/terraform-plugin-framework-validators/int64validator"}}
+
+	float64Validators := func(defs ...string) []schema.Float64Validator {
+		res := make([]schema.Float64Validator, 0, len(defs))
+		for _, def := range defs {
+			res = append(res, schema.Float64Validator{
+				Custom: &schema.CustomValidator{
+					Imports:          float64Import,
+					SchemaDefinition: def,
+				},
+			})
+		}
+		return res
+	}
+
+	int64Validators := func(defs ...string) []schema.Int64Validator {
+		res := make([]schema.Int64Validator, 0, len(defs))
+		for _, def := range defs {
+			res = append(res, schema.Int64Validator{
+				Custom: &schema.CustomValidator{
+					Imports:          int64Import,
+					SchemaDefinition: def,
+				},
+			})
+		}
+		return res
+	}
+
+	wrapBounds := func(typ, format string, target, sibling *base.Schema) *base.SchemaProxy {
+		tCopy := *target
+		tCopy.Type = []string{typ}
+		tCopy.Format = format
+
+		sCopy := *sibling
+		sCopy.AllOf = []*base.SchemaProxy{base.CreateSchemaProxy(&tCopy)}
+
+		return base.CreateSchemaProxy(&base.Schema{
+			Type: []string{"object"},
+			Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+				"value": base.CreateSchemaProxy(&sCopy),
+			}),
+		})
+	}
+
+	testCases := map[string]struct {
+		target      *base.Schema
+		sibling     *base.Schema
+		float64Defs []string
+		int64Defs   []string
+	}{
+		"OAS 3.0 target exclusive lower + sibling stricter inclusive lower": {
+			target: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			sibling: &base.Schema{
+				Minimum: new(float64(2)),
+			},
+			float64Defs: []string{"float64validator.AtLeast(2)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.0 target exclusive upper + sibling stricter inclusive upper": {
+			target: &base.Schema{
+				Maximum:          new(float64(10)),
+				ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			sibling: &base.Schema{
+				Maximum: new(float64(9)),
+			},
+			float64Defs: []string{"float64validator.AtMost(9)"},
+			int64Defs:   []string{"int64validator.AtMost(9)"},
+		},
+		"OAS 3.0 target stricter inclusive lower + sibling looser exclusive lower": {
+			target: &base.Schema{
+				Minimum: new(float64(2)),
+			},
+			sibling: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			float64Defs: []string{"float64validator.AtLeast(2)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.0 target stricter inclusive upper + sibling looser exclusive upper": {
+			target: &base.Schema{
+				Maximum: new(float64(5)),
+			},
+			sibling: &base.Schema{
+				Maximum:          new(float64(10)),
+				ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			float64Defs: []string{"float64validator.AtMost(5)"},
+			int64Defs:   []string{"int64validator.AtMost(5)"},
+		},
+		"OAS 3.0 equal lower with target exclusive and sibling implicit inclusive": {
+			target: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			sibling: &base.Schema{
+				Minimum: new(float64(1)),
+			},
+			float64Defs: []string{"float64validator.AtLeast(1)", "float64validator.NoneOf(\n1,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.0 equal lower with target exclusive and sibling explicit false": {
+			target: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			sibling: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: false},
+			},
+			float64Defs: []string{"float64validator.AtLeast(1)", "float64validator.NoneOf(\n1,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.0 equal lower with target inclusive and sibling exclusive": {
+			target: &base.Schema{
+				Minimum: new(float64(1)),
+			},
+			sibling: &base.Schema{
+				Minimum:          new(float64(1)),
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			float64Defs: []string{"float64validator.AtLeast(1)", "float64validator.NoneOf(\n1,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.0 unpaired boolean exclusive on sibling does not alter target minimum": {
+			target: &base.Schema{
+				Minimum: new(float64(1)),
+			},
+			sibling: &base.Schema{
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			},
+			float64Defs: []string{"float64validator.AtLeast(1)"},
+			int64Defs:   []string{"int64validator.AtLeast(1)"},
+		},
+		"OAS 3.1 target exclusive lower + sibling stricter inclusive lower": {
+			target: &base.Schema{
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 1, B: 1},
+			},
+			sibling: &base.Schema{
+				Minimum: new(float64(2)),
+			},
+			float64Defs: []string{"float64validator.AtLeast(2)"},
+			int64Defs:   []string{"int64validator.AtLeast(2)"},
+		},
+		"OAS 3.1 target inclusive lower + sibling stricter exclusive lower": {
+			target: &base.Schema{
+				Minimum: new(float64(1)),
+			},
+			sibling: &base.Schema{
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 1, B: 2},
+			},
+			float64Defs: []string{"float64validator.AtLeast(2)", "float64validator.NoneOf(\n2,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(3)"},
+		},
+		"OAS 3.1 target stricter exclusive lower + sibling looser inclusive lower": {
+			target: &base.Schema{
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 1, B: 5},
+			},
+			sibling: &base.Schema{
+				Minimum: new(float64(2)),
+			},
+			float64Defs: []string{"float64validator.AtLeast(5)", "float64validator.NoneOf(\n5,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(6)"},
+		},
+		"OAS 3.1 equal lower with target inclusive and sibling exclusive": {
+			target: &base.Schema{
+				Minimum: new(float64(2)),
+			},
+			sibling: &base.Schema{
+				ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 1, B: 2},
+			},
+			float64Defs: []string{"float64validator.AtLeast(2)", "float64validator.NoneOf(\n2,\n)"},
+			int64Defs:   []string{"int64validator.AtLeast(3)"},
+		},
+		"OAS 3.1 target stricter exclusive upper + sibling looser exclusive upper": {
+			target: &base.Schema{
+				ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 1, B: 5},
+			},
+			sibling: &base.Schema{
+				ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 1, B: 10},
+			},
+			float64Defs: []string{"float64validator.AtMost(5)", "float64validator.NoneOf(\n5,\n)"},
+			int64Defs:   []string{"int64validator.AtMost(4)"},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("number double", func(t *testing.T) {
+				t.Parallel()
+
+				builtSchema, err := oas.BuildSchema(wrapBounds("number", "double", testCase.target, testCase.sibling), oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+				if err != nil {
+					t.Fatalf("unexpected error: %s", err)
+				}
+
+				attributes, err := builtSchema.BuildResourceAttributes()
+				if err != nil {
+					t.Fatalf("unexpected error: %s", err)
+				}
+
+				expected := attrmapper.ResourceAttributes{
+					&attrmapper.ResourceFloat64Attribute{
+						Name:                     "value",
+						ComputedOptionalRequired: schema.ComputedOptional,
+						Validators:               float64Validators(testCase.float64Defs...),
+					},
+				}
+
+				if diff := cmp.Diff(attributes, expected); diff != "" {
+					t.Errorf("unexpected difference: %s", diff)
+				}
+			})
+
+			t.Run("integer", func(t *testing.T) {
+				t.Parallel()
+
+				builtSchema, err := oas.BuildSchema(wrapBounds("integer", "", testCase.target, testCase.sibling), oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+				if err != nil {
+					t.Fatalf("unexpected error: %s", err)
+				}
+
+				attributes, err := builtSchema.BuildResourceAttributes()
+				if err != nil {
+					t.Fatalf("unexpected error: %s", err)
+				}
+
+				expected := attrmapper.ResourceAttributes{
+					&attrmapper.ResourceInt64Attribute{
+						Name:                     "value",
+						ComputedOptionalRequired: schema.ComputedOptional,
+						Validators:               int64Validators(testCase.int64Defs...),
+					},
+				}
+
+				if diff := cmp.Diff(attributes, expected); diff != "" {
+					t.Errorf("unexpected difference: %s", diff)
+				}
+			})
+		})
+	}
+
+	t.Run("shared target and sibling schemas are not mutated", func(t *testing.T) {
+		t.Parallel()
+
+		targetSchema := &base.Schema{
+			Type:             []string{"number"},
+			Format:           "double",
+			Minimum:          new(float64(1)),
+			ExclusiveMinimum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+			Maximum:          new(float64(10)),
+			ExclusiveMaximum: &base.DynamicValue[bool, float64]{N: 0, A: true},
+		}
+		siblingSchema := &base.Schema{
+			Minimum: new(float64(2)),
+			Maximum: new(float64(9)),
+			AllOf:   []*base.SchemaProxy{base.CreateSchemaProxy(targetSchema)},
+		}
+
+		rootProxy := base.CreateSchemaProxy(&base.Schema{
+			Type: []string{"object"},
+			Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+				"constrained": base.CreateSchemaProxy(siblingSchema),
+			}),
+		})
+
+		builtSchema, err := oas.BuildSchema(rootProxy, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		if _, err := builtSchema.BuildResourceAttributes(); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		if diff := cmp.Diff(targetSchema.Minimum, new(float64(1))); diff != "" {
+			t.Errorf("targetSchema.Minimum mutated: %s", diff)
+		}
+		if targetSchema.ExclusiveMinimum == nil || !targetSchema.ExclusiveMinimum.IsA() || !targetSchema.ExclusiveMinimum.A {
+			t.Errorf("targetSchema.ExclusiveMinimum mutated: %+v", targetSchema.ExclusiveMinimum)
+		}
+		if diff := cmp.Diff(targetSchema.Maximum, new(float64(10))); diff != "" {
+			t.Errorf("targetSchema.Maximum mutated: %s", diff)
+		}
+		if targetSchema.ExclusiveMaximum == nil || !targetSchema.ExclusiveMaximum.IsA() || !targetSchema.ExclusiveMaximum.A {
+			t.Errorf("targetSchema.ExclusiveMaximum mutated: %+v", targetSchema.ExclusiveMaximum)
+		}
+		if diff := cmp.Diff(siblingSchema.Minimum, new(float64(2))); diff != "" {
+			t.Errorf("siblingSchema.Minimum mutated: %s", diff)
+		}
+		if siblingSchema.ExclusiveMinimum != nil {
+			t.Errorf("siblingSchema.ExclusiveMinimum mutated: %+v", siblingSchema.ExclusiveMinimum)
+		}
+		if diff := cmp.Diff(siblingSchema.Maximum, new(float64(9))); diff != "" {
+			t.Errorf("siblingSchema.Maximum mutated: %s", diff)
+		}
+		if siblingSchema.ExclusiveMaximum != nil {
+			t.Errorf("siblingSchema.ExclusiveMaximum mutated: %+v", siblingSchema.ExclusiveMaximum)
+		}
+	})
+}
+
 // TestBuildSchema_MultiTypeSiblingKeywords covers keywords set alongside a two-element oneOf/anyOf. The branch that
 // gets selected is the one described by the composition, so annotations and constraints on the composing schema have
 // to survive the selection -- but `type` and `format` there describe the union rather than the selected branch, and
@@ -1821,7 +2133,13 @@ func TestBuildSchema_MultiTypeSiblingKeywords(t *testing.T) {
 				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
 					"stringable_number": base.CreateSchemaProxy(&base.Schema{
 						Description: "hey there! I'm the composing schema's description.",
+						Deprecated:  new(true),
 						MinLength:   new(int64(1)),
+						Pattern:     "^[a-z]+$",
+						Enum: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Value: "auto"},
+							{Kind: yaml.ScalarNode, Value: "42"},
+						},
 						OneOf: []*base.SchemaProxy{
 							base.CreateSchemaProxy(&base.Schema{
 								Type: []string{"string"},
@@ -1838,6 +2156,7 @@ func TestBuildSchema_MultiTypeSiblingKeywords(t *testing.T) {
 					Name:                     "stringable_number",
 					ComputedOptionalRequired: schema.ComputedOptional,
 					Description:              new("hey there! I'm the composing schema's description."),
+					DeprecationMessage:       new("This attribute is deprecated."),
 					Validators: []schema.StringValidator{
 						{
 							Custom: &schema.CustomValidator{
@@ -1846,7 +2165,85 @@ func TestBuildSchema_MultiTypeSiblingKeywords(t *testing.T) {
 										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
 									},
 								},
-								SchemaDefinition: "stringvalidator.UTF8LengthAtLeast(1)",
+								SchemaDefinition: "stringvalidator.OneOf(\n\"auto\",\n\"42\",\n)",
+							},
+						},
+					},
+				},
+			},
+		},
+		"type array stringable pair - skips string-only pattern and length while keeping enum": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"mixed_type_enum": base.CreateSchemaProxy(&base.Schema{
+						Type:      []string{"string", "integer"},
+						MinLength: new(int64(3)),
+						MaxLength: new(int64(10)),
+						Pattern:   "^[a-z]+$",
+						Enum: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Value: "auto"},
+							{Kind: yaml.ScalarNode, Value: "42"},
+						},
+					}),
+					"mixed_type_pattern_only": base.CreateSchemaProxy(&base.Schema{
+						Type:      []string{"string", "integer"},
+						MinLength: new(int64(3)),
+						Pattern:   "^[a-z]+$",
+					}),
+					"nullable_string_keeps_pattern": base.CreateSchemaProxy(&base.Schema{
+						Type:      []string{"string", "null"},
+						MinLength: new(int64(3)),
+						Pattern:   "^[a-z]+$",
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "mixed_type_enum",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.StringValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "stringvalidator.OneOf(\n\"auto\",\n\"42\",\n)",
+							},
+						},
+					},
+				},
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "mixed_type_pattern_only",
+					ComputedOptionalRequired: schema.ComputedOptional,
+				},
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "nullable_string_keeps_pattern",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.StringValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "stringvalidator.UTF8LengthAtLeast(3)",
+							},
+						},
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "regexp",
+									},
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "stringvalidator.RegexMatches(regexp.MustCompile(\"^[a-z]+$\"), \"\")",
 							},
 						},
 					},
@@ -1882,6 +2279,72 @@ func TestBuildSchema_MultiTypeSiblingKeywords(t *testing.T) {
 				},
 			},
 		},
+		"anyOf with stringable pair - omits branch-specific string validators": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"mode": base.CreateSchemaProxy(&base.Schema{
+						AnyOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type:      []string{"string"},
+								MinLength: new(int64(4)),
+								Pattern:   "^[a-z]+$",
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "auto"},
+								},
+							}),
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"integer"},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "mode",
+					ComputedOptionalRequired: schema.ComputedOptional,
+				},
+			},
+		},
+		"anyOf with nullable string branch - preserves branch string validators": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"nullable_mode": base.CreateSchemaProxy(&base.Schema{
+						AnyOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"string"},
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "auto"},
+								},
+							}),
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"null"},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "nullable_mode",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.StringValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{
+										Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator",
+									},
+								},
+								SchemaDefinition: "stringvalidator.OneOf(\n\"auto\",\n)",
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -1895,6 +2358,278 @@ func TestBuildSchema_MultiTypeSiblingKeywords(t *testing.T) {
 			}
 
 			attributes, err := schema.BuildResourceAttributes()
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+
+			if diff := cmp.Diff(attributes, testCase.expectedAttributes); diff != "" {
+				t.Errorf("unexpected difference: %s", diff)
+			}
+		})
+	}
+}
+
+func TestBuildSchema_NullableStringableUnion(t *testing.T) {
+	t.Parallel()
+
+	testCases := map[string]struct {
+		schemaProxy        *base.SchemaProxy
+		expectedAttributes attrmapper.ResourceAttributes
+	}{
+		"outer anyOf [null, anyOf(string, integer)] with sibling pattern, lengths, and enum": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"val": base.CreateSchemaProxy(&base.Schema{
+						Pattern:   "^[a-z]+$",
+						MinLength: new(int64(2)),
+						MaxLength: new(int64(5)),
+						Enum: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Value: "ab"},
+							{Kind: yaml.ScalarNode, Value: "42"},
+							{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"},
+						},
+						AnyOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"null"},
+							}),
+							base.CreateSchemaProxy(&base.Schema{
+								AnyOf: []*base.SchemaProxy{
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"integer"}}),
+								},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "val",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					Validators: []schema.StringValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"},
+								},
+								SchemaDefinition: "stringvalidator.OneOf(\n\"ab\",\n\"42\",\n)",
+							},
+						},
+					},
+				},
+			},
+		},
+		"outer anyOf [anyOf(string, integer), null] with sibling pattern": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"val": base.CreateSchemaProxy(&base.Schema{
+						Pattern: "^[a-z]+$",
+						AnyOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								AnyOf: []*base.SchemaProxy{
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"integer"}}),
+								},
+							}),
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"null"},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "val",
+					ComputedOptionalRequired: schema.ComputedOptional,
+				},
+			},
+		},
+		"outer oneOf [null, {type: [string, integer]}] with sibling pattern": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"val": base.CreateSchemaProxy(&base.Schema{
+						Pattern: "^[a-z]+$",
+						OneOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"null"},
+							}),
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"string", "integer"},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "val",
+					ComputedOptionalRequired: schema.ComputedOptional,
+				},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			built, err := oas.BuildSchema(testCase.schemaProxy, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+
+			attributes, err := built.BuildResourceAttributes()
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+
+			if diff := cmp.Diff(attributes, testCase.expectedAttributes); diff != "" {
+				t.Errorf("unexpected difference: %s", diff)
+			}
+		})
+	}
+}
+
+func TestBuildSchema_ComposeProxiesStringableUnion(t *testing.T) {
+	t.Parallel()
+
+	testCases := map[string]struct {
+		schemaProxy        *base.SchemaProxy
+		expectedAttributes attrmapper.ResourceAttributes
+	}{
+		"allOf array with stringable union items and sibling pattern and minLength": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"values": base.CreateSchemaProxy(&base.Schema{
+						Items: &base.DynamicValue[*base.SchemaProxy, bool]{
+							A: base.CreateSchemaProxy(&base.Schema{
+								Pattern:   "^[a-z]+$",
+								MinLength: new(int64(2)),
+							}),
+						},
+						AllOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"array"},
+								Items: &base.DynamicValue[*base.SchemaProxy, bool]{
+									A: base.CreateSchemaProxy(&base.Schema{
+										AnyOf: []*base.SchemaProxy{
+											base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+											base.CreateSchemaProxy(&base.Schema{Type: []string{"integer"}}),
+										},
+									}),
+								},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceListAttribute{
+					Name:                     "values",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					ElementType: schema.ElementType{
+						String: &schema.StringType{},
+					},
+				},
+			},
+		},
+		"allOf array with stringable union items and sibling enum plus pattern": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"values": base.CreateSchemaProxy(&base.Schema{
+						Items: &base.DynamicValue[*base.SchemaProxy, bool]{
+							A: base.CreateSchemaProxy(&base.Schema{
+								Pattern: "^[a-z]+$",
+								Enum: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Value: "ab"},
+									{Kind: yaml.ScalarNode, Value: "42"},
+								},
+							}),
+						},
+						AllOf: []*base.SchemaProxy{
+							base.CreateSchemaProxy(&base.Schema{
+								Type: []string{"array"},
+								Items: &base.DynamicValue[*base.SchemaProxy, bool]{
+									A: base.CreateSchemaProxy(&base.Schema{
+										AnyOf: []*base.SchemaProxy{
+											base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+											base.CreateSchemaProxy(&base.Schema{Type: []string{"integer"}}),
+										},
+									}),
+								},
+							}),
+						},
+					}),
+				}),
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceListAttribute{
+					Name:                     "values",
+					ComputedOptionalRequired: schema.ComputedOptional,
+					ElementType: schema.ElementType{
+						String: &schema.StringType{},
+					},
+					Validators: []schema.ListValidator{
+						{
+							Custom: &schema.CustomValidator{
+								Imports: []code.Import{
+									{Path: "github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"},
+									{Path: "github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"},
+								},
+								SchemaDefinition: "listvalidator.ValueStringsAre(\nstringvalidator.OneOf(\n\"ab\",\n\"42\",\n),\n)",
+							},
+						},
+					},
+				},
+			},
+		},
+		"allOf object with colliding stringable union property and sibling pattern": {
+			schemaProxy: base.CreateSchemaProxy(&base.Schema{
+				Type: []string{"object"},
+				Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+					"val": base.CreateSchemaProxy(&base.Schema{
+						Pattern: "^[a-z]+$",
+					}),
+				}),
+				AllOf: []*base.SchemaProxy{
+					base.CreateSchemaProxy(&base.Schema{
+						Type: []string{"object"},
+						Properties: orderedmap.ToOrderedMap(map[string]*base.SchemaProxy{
+							"val": base.CreateSchemaProxy(&base.Schema{
+								AnyOf: []*base.SchemaProxy{
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"string"}}),
+									base.CreateSchemaProxy(&base.Schema{Type: []string{"integer"}}),
+								},
+							}),
+						}),
+					}),
+				},
+			}),
+			expectedAttributes: attrmapper.ResourceAttributes{
+				&attrmapper.ResourceStringAttribute{
+					Name:                     "val",
+					ComputedOptionalRequired: schema.ComputedOptional,
+				},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			built, err := oas.BuildSchema(testCase.schemaProxy, oas.SchemaOpts{}, oas.GlobalSchemaOpts{})
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+
+			attributes, err := built.BuildResourceAttributes()
 			if err != nil {
 				t.Fatalf("unexpected error: %s", err)
 			}
